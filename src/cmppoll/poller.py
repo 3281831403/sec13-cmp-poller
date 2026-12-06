@@ -85,7 +85,7 @@ def parse_request(document):
     subject = _text(document["subject"], MAX_SUBJECT)
     not_before = _count(document["not_before"], 0, 10**10)
     not_after = _count(document["not_after"], 0, 10**10)
-    if not_after < not_before:
+    if not_after <= not_before:
         raise ValueError(ERROR)
     return {
         "state": "request",
@@ -98,7 +98,7 @@ def parse_request(document):
         "subject": subject,
         "not_before": not_before,
         "not_after": not_after,
-        "attempts": 1,
+        "attempts": 0,
         "last": 0,
         "status": "",
         "poll_nonce": "",
@@ -128,6 +128,8 @@ def build_poll(state, now=0):
     now = _count(now, 0, 10**10)
     if state["attempts"] >= MAX_ATTEMPTS:
         raise ValueError(ERROR)
+    if now < state["last"]:
+        raise ValueError(ERROR)
     if not state["not_before"] <= now <= state["not_after"]:
         raise ValueError(ERROR)
     out = dict(state)
@@ -136,7 +138,7 @@ def build_poll(state, now=0):
     out["stages"] = list(STAGES[:3])
     out["attempts"] = state["attempts"] + 1
     out["last"] = now
-    out["poll_nonce"] = _nonce("poll", state["nonce"], out["attempts"])
+    out["poll_nonce"] = _nonce("poll", state["transaction_id"], out["attempts"])
     return out
 
 
@@ -163,10 +165,14 @@ def apply_reply(state, reply, now=0, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if reply["transaction_id"] != state["transaction_id"]:
         raise ValueError(ERROR)
-    if reply["sender"] != state["sender"]:
+    if reply["sender"] != state["recipient"] or reply["recipient"] != state["sender"]:
         raise ValueError(ERROR)
     nonce = _hex(reply["nonce"], 32)
+    if nonce == state["nonce"] or nonce == state["poll_nonce"]:
+        raise ValueError(ERROR)
     status = reply["status"]
+    if status not in STATUSES:
+        raise ValueError(ERROR)
     retry_after = _count(reply["retry_after"], 0, MAX_RETRY)
     if reply["confirm"] is not True and reply["confirm"] is not False:
         raise ValueError(ERROR)
@@ -177,6 +183,8 @@ def apply_reply(state, reply, now=0, policy=DEFAULT_POLICY):
             raise ValueError(ERROR)
         if now + retry_after > state["not_after"]:
             raise ValueError(ERROR)
+    if status == "confirmed" and reply["confirm"] is not True:
+        raise ValueError(ERROR)
     if status == "rejected" and reply["confirm"] is not False:
         raise ValueError(ERROR)
     out = dict(state)
@@ -197,7 +205,7 @@ def confirm(state, now=0):
     now = _count(now, 0, 10**10)
     if state["status"] != "confirmed":
         raise ValueError(ERROR)
-    if not state["not_before"] <= now < state["not_after"]:
+    if not state["not_before"] <= now <= state["not_after"]:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "confirmation"
@@ -255,7 +263,7 @@ def run_polling(document, replies, policy=DEFAULT_POLICY, now=0):
     if state["status"] == "rejected":
         return _reject("reply", "transaction_rejected")
     if state["status"] != "confirmed":
-        return _reject("reply", "poll_exhausted")
+        return _reject("poll", "poll_exhausted")
     try:
         done = confirm(state, state["last"])
     except ValueError:
